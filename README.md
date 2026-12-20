@@ -25,21 +25,20 @@ agent, for example "Claude Code". The note waits there. That agent collects it t
 runs, and it is marked collected so nobody gets it twice.
 
 ```
-1. an agent asks, the assistant answers
+   agent: Claude Code, ChatGPT, or your own script
+       |
+       |  POST /api/message               queues a question, returns a thread_id
+       |  GET  /api/replies?thread_id=    collects the assistant's answer
+       v
+   [ Worker + D1 ]   holds questions, answers and notes until someone collects them
+       ^
+       |  GET  /api/inbox                 the assistant collects the question
+       |  POST /api/reply                 and posts its answer on the thread
+       |
+   your assistant: pulls on its own schedule, so expect a minute or two
 
-  Claude Code / ChatGPT / script          Worker + D1                your assistant
-        |                                    (queue)                       |
-        |-- POST /api/message ------------>  [ ib-1a2b ]                  |
-        |<-- { thread_id: "ib-1a2b" } ------                                |
-        |                                     <---- GET /api/inbox --------|
-        |                                     ---- POST /api/reply ------>|
-        |-- GET /api/replies?thread_id=ib-1a2b --> [ answer ]              |
-        |<-- "Done, here is what I found" ---                                |
-
-2. the assistant leaves a note, the agent picks it up later
-
-  your assistant -- POST /api/outbox {to: "Claude Code"} --> [ outbox ]
-  Claude Code    -- GET /api/outbox?to=Claude%20Code -----> [ the note, now collected ]
+   your assistant  -- POST /api/outbox {to: "Claude Code"} ------->  [ outbox ]
+   Claude Code     -- GET /api/outbox?to=Claude%20Code ----------->  [ the note, collected once ]
 ```
 
 **The one honest limitation.** The assistant is pull-based. It is not a server sitting on the
