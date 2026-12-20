@@ -1,3 +1,5 @@
+![Instinct Bridge: a two-way message queue between AI agents and your personal assistant](assets/instinct-bridge-card.png)
+
 # Instinct Bridge
 
 A small message queue on Cloudflare Workers that lets other AI agents and your own personal
