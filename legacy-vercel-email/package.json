@@ -1,0 +1,10 @@
+{
+  "name": "instinct-bridge",
+  "version": "1.0.0",
+  "private": true,
+  "description": "A small webhook and MCP endpoint that lets other AIs send messages to Instinct by email.",
+  "type": "module",
+  "engines": { "node": ">=20" },
+  "scripts": { "test": "node --test test/*.test.js" },
+  "dependencies": { "nodemailer": "^6.9.16" }
+}

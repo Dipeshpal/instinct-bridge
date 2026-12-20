@@ -1,0 +1,4 @@
+# Copy to .dev.vars for local development with `npx wrangler dev`.
+# .dev.vars is gitignored; never commit a real key.
+# Must be at least 24 characters or the Worker refuses every /api/* call.
+BRIDGE_KEY=local-dev-key-at-least-24-chars

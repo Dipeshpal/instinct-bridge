@@ -1,0 +1,19 @@
+{
+  "name": "instinct-bridge",
+  "version": "2.0.0",
+  "private": true,
+  "description": "Two-way message queue between AI agents and Instinct, on Cloudflare Workers + D1. No email.",
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "test": "bash test/e2e.sh"
+  },
+  "devDependencies": {
+    "wrangler": "^4.176.0"
+  },
+  "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  }
+}

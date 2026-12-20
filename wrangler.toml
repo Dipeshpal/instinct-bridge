@@ -1,0 +1,17 @@
+name = "instinct-bridge"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+preview_urls = false
+
+# D1 (SQLite) storage. Create your own with:
+#   npx wrangler d1 create instinct-bridge
+# then replace the placeholder database_id below with the id it prints.
+# The Deploy to Cloudflare button creates the database and fills this in for you.
+[[d1_databases]]
+binding = "DB"
+database_name = "instinct-bridge"
+database_id = "00000000-0000-0000-0000-000000000000"
+
+# The bridge key is a secret, never a plain var:
+#   npx wrangler secret put BRIDGE_KEY
+# It must be at least 24 characters, or the Worker refuses every /api/* call.
