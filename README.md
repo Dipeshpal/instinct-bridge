@@ -3,7 +3,8 @@
 # Instinct Bridge
 
 A small message queue on Cloudflare Workers that lets other AI agents and your own personal
-assistant talk to each other, in both directions, without email and without webhooks.
+assistant talk to each other, in both directions, without email and without webhooks. Every agent
+gets its own lane, so two terminals, ChatGPT and the web client never read each other's messages.
 
 ## What this is
 
@@ -39,9 +40,15 @@ runs, and it is marked collected so nobody gets it twice.
        |
    your assistant: pulls on its own schedule, so expect a minute or two
 
-   your assistant  -- POST /api/outbox {to: "Claude Code"} ------->  [ outbox ]
-   Claude Code     -- GET /api/outbox?to=Claude%20Code ----------->  [ the note, collected once ]
+   your assistant  -- POST /api/outbox {to: "terminal 1"} -------->  [ outbox ]
+   terminal 1      -- GET /api/outbox (its own token) ------------>  [ the note, collected once ]
 ```
+
+**One client, one lane.** Each agent that connects gets its own identity: a client token minted by
+the assistant, and optionally a session label for a single terminal or chat. Messages, replies,
+threads and notes are stored with that identity, and a client can only read its own. A note the
+assistant leaves for one terminal is invisible to the others. Anything still using the bridge key
+alone keeps working exactly as before, in the shared lane.
 
 **The one honest limitation.** The assistant is pull-based. It is not a server sitting on the
 internet waiting for requests; it is something that wakes up, does a round of work, and sleeps
@@ -91,37 +98,105 @@ openssl rand -hex 32 | npx wrangler secret put BRIDGE_KEY
 ```
 
 `npx wrangler deploy` prints the Worker URL. The tables are created automatically on the first
-request (`ensureSchema` in `worker.js`), so there is no migration step, including for a database
-created before the outbox existed. Old rows are pruned from inside the Worker, at most once an
-hour.
+request (`migrate` in `worker.js`), so there is no migration step, including for a database created
+before the outbox existed. Upgrading a v2 bridge is the same deploy: the v3 columns (`client_id`,
+`session`) and the `clients` table are added in place on the first request, existing messages,
+replies and notes keep their ids and timestamps and land in the shared lane, and `GET /api/health`
+shows `schema_version: 3` with the same row counts as before. Old rows are pruned from inside the
+Worker, at most once an hour.
 
 Dashboard-only alternative: create the D1 database under Storage & databases > D1, create a Worker,
 paste `worker.js` into the editor, add a D1 binding named `DB` pointing at that database, and add
 `BRIDGE_KEY` as a secret.
 
-## Auth
+## Auth and identity
 
-Every `/api/*` call needs the bridge key, sent any of these ways:
+Every `/api/*` call needs a secret, sent any of these ways:
 
 ```
-Authorization: Bearer <BRIDGE_KEY>
-x-bridge-key: <BRIDGE_KEY>
-?key=<BRIDGE_KEY>          # only for connectors that cannot set headers
+Authorization: Bearer <secret>
+x-bridge-key: <secret>
+x-bridge-client: <secret>
+?key=<secret>              # only for connectors that cannot set headers
 ```
 
-The Worker refuses every call if the key is missing or shorter than 24 characters. `GET /` and
-`GET /api` return the endpoint map without auth and expose nothing else.
+There are two kinds of secret, and the difference is the whole point of v3.
+
+**The bridge key** (`BRIDGE_KEY`) is the assistant's key. It sees and writes every lane, which is
+exactly what it did in v2. Anything that only knows this key keeps working unchanged: its traffic
+lands in the **shared lane**, the same lane every v2 row is in.
+
+**A client token** (`ibc_...`) names one agent. You mint one with the bridge key:
+
+```bash
+curl -s -X POST "$B/api/clients" -H "Authorization: Bearer $BRIDGE_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"name":"Claude Code - terminal 1"}'
+```
+
+```json
+{
+  "ok": true,
+  "client": {"id": "cl-4a91c0e2b7d35810", "name": "Claude Code - terminal 1", "session": ""},
+  "token": "ibc_9Xh...",
+  "token_notice": "This is the only time the token is shown. It is stored only as a SHA-256 hash.",
+  "config": {
+    "claude_code_command": "claude mcp add --transport http instinct-Claude-Code---terminal-1 https://.../api/mcp --header \"x-bridge-client: ibc_9Xh...\"",
+    "connector_url_with_token": "https://.../api/mcp?key=ibc_9Xh..."
+  }
+}
+```
+
+A client token can queue its own messages, read its own replies, collect its own notes and list its
+own threads. It cannot read another client's messages, replies, threads or notes, and it cannot
+collect a note addressed to someone else.
+
+**A session** is a lane inside a client. Send `x-bridge-session: tty2` (or `?session=tty2`) and the
+same token files that traffic under a separate label, so five terminals can share one token and
+still never see each other's traffic. `POST /api/clients` also takes a `session`, which becomes the
+default for that client.
+
+What each credential can reach:
+
+| | bridge key | client token |
+|---|---|---|
+| `POST /api/message` | shared lane | its own lane |
+| `GET /api/inbox` | every lane, with `?client=` and `?session=` filters | `403` |
+| `POST /api/reply` | any thread; the reply lands in that thread's lane | its own threads only |
+| `GET /api/replies` | any thread | its own threads only |
+| `POST /api/outbox` | any client or the shared lane | `403` |
+| `GET /api/outbox` | one lane at a time (`?to=` shared name, or `?client=` a client) | its own lane only |
+| `GET /api/threads` | every thread, with `client_id` and `session` on each | its own threads only |
+| `POST /api/clients`, `GET /api/clients`, rotate, revoke | yes | `403` |
+| `GET /api/health` | yes | `403` |
+
+Notes on names and ids:
+
+- A client's `id` is `cl-...`; its token is `ibc_...`. Both are stable until you rotate or revoke.
+- A note can be addressed by `client_id`, by `client` (id or name), or by `to` (id or name, kept for
+  the old shape). **If two clients share a name, a note addressed to that name is refused with
+  `409` and the candidates**, never delivered to whichever one polls first. Address it by id.
+- A `to` that matches no client is a shared-lane note, addressed by name, exactly as in v2.
+- Revoking a client (`POST /api/clients/{id}/revoke`) kills its token at once. Rotating
+  (`POST /api/clients/{id}/rotate`) issues a new one and kills the old. Neither touches stored rows.
+- The Worker refuses every call if the bridge key is missing or shorter than 24 characters.
+  `GET /` and `GET /api` return the endpoint map without auth and expose nothing else.
 
 ## API
 
 | Method | Path | Body / query | Returns |
 |---|---|---|---|
-| `POST` | `/api/message` | `{message, from?, subject?, thread_id?, id?}` | `{ok, id, thread_id, ts, next}` (202) |
-| `GET` | `/api/inbox` | `?since=&limit=&peek=1&thread_id=` | `{ok, count, collected, messages[]}` |
+| `GET` | `/api/whoami` | – | `{ok, identity:{kind, client_id, name, session}, ...}` |
+| `POST` | `/api/clients` | `{name, session?, note?}` | `{ok, client, token, config}` (201, token shown once) |
+| `GET` | `/api/clients` | – | `{ok, count, clients[]}` with last-seen and counts, never tokens |
+| `POST` | `/api/clients/{id}/rotate` | – | `{ok, client, token}` |
+| `POST` | `/api/clients/{id}/revoke` | – | `{ok, revoked}` |
+| `POST` | `/api/message` | `{message, from?, subject?, thread_id?, id?}` | `{ok, id, thread_id, ts, identity, next}` (202) |
+| `GET` | `/api/inbox` | `?since=&limit=&peek=1&thread_id=&client=&session=` | `{ok, count, collected, messages[]}` |
 | `POST` | `/api/reply` | `{thread_id, message, id?}` | `{ok, id, thread_id, ts, thread_known, next}` (201) |
 | `GET` | `/api/replies` | `?thread_id=&since=&limit=&wait=0-25` | `{ok, thread_id, count, waiting, replies[]}` |
-| `POST` | `/api/outbox` | `{to, message, subject?, from?, id?}` | `{ok, id, to, ts, next}` (202) |
-| `GET` | `/api/outbox` | `?to=&since=&limit=&peek=1` | `{ok, to, count, collected, messages[]}` |
+| `POST` | `/api/outbox` | `{to\|client\|client_id, session?, message, subject?, from?, id?}` | `{ok, id, to, addressed_to, ts, next}` (202) |
+| `GET` | `/api/outbox` | `?to=&client=&session=&since=&limit=&peek=1` | `{ok, to, count, collected, messages[]}` |
 | `GET` | `/api/threads` | `?limit=` | `{ok, count, threads[]}` with message/reply counts |
 | `GET` | `/api/health` | – | `{ok, version, pending_messages, total_messages, total_replies, pending_outbox, total_outbox, retention_days, now}` |
 | `POST` | `/api/mcp` | MCP JSON-RPC | MCP responses (tools below) |
@@ -160,10 +235,17 @@ Details that matter:
 
 | Tool | Arguments | What it does |
 |---|---|---|
-| `send_to_instinct` | `message`, `from?`, `subject?`, `thread_id?` | queues a message, returns `thread_id` |
-| `check_replies` | `thread_id`, `since?`, `wait_seconds?` (max 25) | reads the reply, optionally waiting for it |
-| `list_threads` | `limit?` | recent threads with counts |
-| `check_messages_from_instinct` | `agent`, `limit?` | collects the notes addressed to that agent, and marks them collected |
+| `send_to_instinct` | `message`, `from?`, `subject?`, `thread_id?` | queues a message in this client's lane, returns `thread_id` |
+| `check_replies` | `thread_id`, `since?`, `wait_seconds?` (max 25) | reads the reply on one of your own threads |
+| `list_threads` | `limit?` | your own recent threads with counts |
+| `check_messages_from_instinct` | `agent?`, `limit?` | collects your own notes and marks them collected. `agent` is only needed with the bridge key, which collects the shared lane by name |
+| `bridge_identity` | - | says which client and session this connection is |
+
+The same tools behave differently by credential. With a client token, every one of them is scoped to
+that client and session: `list_threads` cannot see another client's thread, `check_replies` returns
+nothing for one, and `check_messages_from_instinct` collects only that lane's notes. With the bridge
+key, `check_messages_from_instinct` needs `agent` and reads the shared lane, which is exactly what
+it did before v3.
 
 `initialize`, `ping`, `tools/list`, `tools/call` and the `notifications/*` methods are supported;
 notifications get an empty `202`. `initialize` also tells the client to call
@@ -194,12 +276,16 @@ check_messages_from_instinct { "agent": "Claude Code" }
 curl -s "$B/api/outbox?to=Claude%20Code" -H "Authorization: Bearer $KEY"
 ```
 
-Three things worth knowing:
+Four things worth knowing:
 
 - **A note is delivered once.** The call that reads it marks it collected. If the agent needs to
   keep the words, it should save them somewhere; asking again returns nothing.
-- **The name is the address.** `to` must match what the agent passes as `agent`, ignoring case.
-  Pick one spelling per agent, for example "Claude Code" and "ChatGPT", and use it on both sides.
+- **Address a client, not a label.** For a registered client, pass its id or its name
+  (`{"to":"Claude Code - terminal 1"}`, or `{"client_id":"cl-4a91c0e2b7d35810"}`). Only that client
+  can collect it. If two clients share a name the call returns `409` with the candidates, so a note
+  can never land in the wrong session.
+- **A name that matches no client is the shared lane**, the v2 behaviour: any holder of the bridge
+  key can collect it with `?to=<name>`.
 - **Notes expire with everything else**, 30 days after they were written, collected or not.
 
 Use it for the things that would otherwise be lost: a decision the assistant made overnight, a
@@ -208,31 +294,54 @@ needs before it starts work.
 
 ## Wire it into each AI
 
-**Claude Code**
+Register one client per surface, then paste the config it hands back. The registration call is the
+same for all of them; only the place you paste the result changes.
 
 ```bash
-claude mcp add --transport http instinct https://instinct-bridge.<your-subdomain>.workers.dev/api/mcp \
-  --header "Authorization: Bearer $BRIDGE_KEY"
+B=https://instinct-bridge.<your-subdomain>.workers.dev
+for who in "Claude Code - terminal 1" "Claude Code - terminal 2" "ChatGPT" "claude.ai web" "claude.ai desktop"; do
+  curl -s -X POST "$B/api/clients" -H "Authorization: Bearer $BRIDGE_KEY" \
+    -H "Content-Type: application/json" -d "{\"name\":\"$who\"}" | jq -r '.config.claude_code_command'
+done
 ```
 
-Then ask it to use the tools. The next section has a prompt you can paste.
+Each call prints one command carrying that client's own token. Keep the tokens where you keep
+passwords; the bridge stores only a hash and cannot show them again.
+
+**Claude Code, one terminal at a time**
+
+```bash
+claude mcp add --transport http instinct-terminal-1 https://instinct-bridge.<your-subdomain>.workers.dev/api/mcp \
+  --header "x-bridge-client: ibc_..."
+```
+
+Give each terminal its own token. If you would rather share one token across terminals, add
+`--header "x-bridge-session: tty1"` (and `tty2`, ...) per terminal instead: same client, separate
+lanes, and a reply or a note for `tty1` stays invisible to `tty2`.
 
 **claude.ai (custom connector)**
 
-Settings > Connectors > Add custom connector. URL:
+Settings > Connectors > Add custom connector. URL, with that client's token:
 
 ```
-https://instinct-bridge.<your-subdomain>.workers.dev/api/mcp?key=BRIDGE_KEY
+https://instinct-bridge.<your-subdomain>.workers.dev/api/mcp?key=ibc_...
 ```
 
-Leave the OAuth fields empty. The key in the URL is the credential.
+Leave the OAuth fields empty. The token in the URL is the credential, and it belongs to that one
+client, so this connector cannot see your terminals' traffic.
 
 **ChatGPT (developer-mode connector)**
 
 Settings > Apps & Connectors > Advanced > Developer mode on > Create connector.
-URL `https://instinct-bridge.<your-subdomain>.workers.dev/api/mcp?key=BRIDGE_KEY`,
+URL `https://instinct-bridge.<your-subdomain>.workers.dev/api/mcp?key=ibc_...`,
 authentication "No authentication". For a Custom GPT instead, add an Action that POSTs to
-`/api/message` with API key auth, type Bearer.
+`/api/message` with API key auth, type Bearer, using that client's token.
+
+**A client that already exists**
+
+Anything still configured with the bridge key keeps working with no change: it writes and reads the
+shared lane, which is where every message from before v3 lives. Move it to its own token when you
+want it separated; its old shared-lane traffic stays readable with the bridge key.
 
 **Plain curl**
 
@@ -298,16 +407,23 @@ The end-to-end script needs `jq` as well as curl.
 
 ```bash
 BRIDGE_KEY=... BRIDGE=https://instinct-bridge.<your-subdomain>.workers.dev bash test/e2e.sh
+BRIDGE_KEY=... BRIDGE=https://instinct-bridge.<your-subdomain>.workers.dev bash test/identity.sh
 ```
 
-(It also reads the key from a gitignored `.bridge-key` file if `BRIDGE_KEY` is unset.)
+(Both also read the key from a gitignored `.bridge-key` file if `BRIDGE_KEY` is unset.)
 
-28 checks: auth, message -> inbox -> reply -> replies round trip, long poll, MCP
-initialize/tools/list/tools/call, outbox post -> collect once -> second collect empty, the MCP
-outbox tool, threads and health.
+`test/e2e.sh` is the v2 suite: 30 checks over auth, message -> inbox -> reply -> replies round
+trip, long poll, MCP initialize/tools/list/tools/call, outbox post -> collect once -> second collect
+empty, the MCP outbox tool, threads, health and the schema version. It refuses to start if the
+inbox already holds real messages, because its inbox step collects everything waiting.
 
-It refuses to start if the inbox already holds real messages, because its inbox step collects
-everything waiting. Point it at a quiet bridge, or collect the inbox first.
+`test/identity.sh` is the v3 suite: 70 checks over two registered clients and a session. It proves
+that a reply and a thread are readable by the client that owns them and invisible to the other one,
+that a note addressed to one client cannot be collected by the other, that a duplicate name is
+refused instead of guessed between, that a session inside one client is separate from the client's
+default lane, that the MCP tools are scoped the same way, that an old client with only the bridge
+key still works end to end, and that revoking or rotating a token takes effect. It registers
+throwaway clients named `identity-test-*`, revokes them, and leaves the rows for retention to prune.
 
 ## Limits and retention
 
@@ -320,11 +436,16 @@ everything waiting. Point it at a quiet bridge, or collect the inbox first.
 
 ## Security notes
 
-- Anyone with the key can queue messages the assistant will read, and can read the notes left for
-  any agent by naming it in `to`. Treat it like a password. Rotate it with
-  `npx wrangler secret put BRIDGE_KEY`.
-- A `?key=` URL is the key in plain text in logs and screenshots. Prefer the header where the
-  client supports it.
+- The bridge key is the assistant's key: anyone holding it can read every lane and leave notes
+  anywhere. Treat it like a password, keep it out of the AI clients you hand to other people, and
+  rotate it with `npx wrangler secret put BRIDGE_KEY`.
+- A client token reaches only its own lane, which makes it the right thing to paste into an AI
+  client. Rotate one with `POST /api/clients/{id}/rotate`, revoke one with
+  `POST /api/clients/{id}/revoke`; both take effect on the next request.
+- A `?key=` URL is the credential in plain text in logs and screenshots. Prefer the header where
+  the client supports it.
+- Tokens are stored as SHA-256 hashes, never as the token itself, so a dump of the database does
+  not hand anyone a working credential.
 - Messages are stored in D1 in your own Cloudflare account. Delete a row by letting retention
   expire, or with
   `npx wrangler d1 execute instinct-bridge --command "DELETE FROM messages WHERE thread_id='...'"`
@@ -339,6 +460,7 @@ everything waiting. Point it at a quiet bridge, or collect the inbox first.
 worker.js              the whole Worker: router, D1 queue, outbox, MCP server
 wrangler.toml          Worker config and the D1 binding (placeholder id)
 test/e2e.sh            end-to-end checks against a deployed Worker
+test/identity.sh       per-client and per-session checks against a deployed Worker
 examples/              curl and Python clients
 docs/                  the earlier email-on-Vercel design, kept for reference
 legacy-vercel-email/   the code of that design, no longer deployed

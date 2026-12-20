@@ -62,8 +62,9 @@ M1=$(curl -s -X POST "$B/api/mcp" -H "Authorization: Bearer $KEY" -H 'Content-Ty
 check "mcp server name" "$(echo "$M1" | jq -r .result.serverInfo.name)" "instinct-bridge"
 M2=$(curl -s -X POST "$B/api/mcp" -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
   -d '{"jsonrpc":"2.0","id":2,"method":"tools/list"}')
-check "mcp tool count" "$(echo "$M2" | jq -r '.result.tools | length')" "4"
+check "mcp tool count" "$(echo "$M2" | jq -r '.result.tools | length')" "5"
 check "mcp outbox tool present" "$(echo "$M2" | jq -r '[.result.tools[].name] | index("check_messages_from_instinct") != null')" "true"
+check "mcp identity tool present" "$(echo "$M2" | jq -r '[.result.tools[].name] | index("bridge_identity") != null')" "true"
 
 echo "== 9. MCP send_to_instinct -> inbox -> reply -> check_replies"
 M3=$(curl -s -X POST "$B/api/mcp" -H "Authorization: Bearer $KEY" -H 'Content-Type: application/json' \
@@ -109,6 +110,7 @@ TH=$(curl -s "$B/api/threads" -H "Authorization: Bearer $KEY")
 check "threads listed" "$(echo "$TH" | jq -r '.count >= 2')" "true"
 H2=$(curl -s "$B/api/health" -H "Authorization: Bearer $KEY")
 check "health counts outbox" "$(echo "$H2" | jq -r '.total_outbox >= 2')" "true"
+check "schema is v3" "$(echo "$H2" | jq -r .schema_version)" "3"
 
 echo
 echo "RESULT: $pass passed, $fail failed"
