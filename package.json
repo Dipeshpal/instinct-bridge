@@ -1,6 +1,6 @@
 {
   "name": "instinct-bridge",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "private": true,
   "description": "Two-way message queue between AI agents and Instinct, on Cloudflare Workers + D1. No email.",
   "type": "module",

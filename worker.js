@@ -7,16 +7,21 @@
  *   agent --POST /api/message--> [D1 queue] --GET /api/inbox--> assistant
  *   agent <--GET /api/replies-- [D1 queue] <--POST /api/reply-- assistant
  *
+ * And in the other direction, without the agent having asked first: the assistant leaves a
+ * note addressed to one named agent, and that agent collects it the next time it runs.
+ *
+ *   assistant --POST /api/outbox--> [D1 outbox] --GET /api/outbox?to=--> agent
+ *
  * Auth: every /api/* call needs the bridge key, sent as
  *   Authorization: Bearer <key>   or   x-bridge-key: <key>   or   ?key=<key>
  *
  * Storage: Cloudflare D1 (SQLite). Free plan. Tables are created on first use.
- * Retention: messages and replies older than RETENTION_DAYS are pruned.
+ * Retention: messages, replies and outbox notes older than RETENTION_DAYS are pruned.
  */
 
-const VERSION = "2.0.0";
+const VERSION = "2.1.0";
 const RETENTION_DAYS = 30;
-const LIMITS = { body: 8000, sender: 64, subject: 200, thread: 64, id: 64 };
+const LIMITS = { body: 8000, sender: 64, recipient: 64, subject: 200, thread: 64, id: 64 };
 const DEFAULT_LIMIT = 50;
 const MAX_LIMIT = 200;
 const MAX_BODY_BYTES = 64 * 1024;
@@ -43,6 +48,16 @@ CREATE TABLE IF NOT EXISTS replies (
   delivered_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS replies_thread ON replies (thread_id, ts);
+CREATE TABLE IF NOT EXISTS outbox (
+  id TEXT PRIMARY KEY,
+  recipient TEXT NOT NULL,
+  sender TEXT NOT NULL DEFAULT '',
+  subject TEXT NOT NULL DEFAULT '',
+  body TEXT NOT NULL,
+  ts INTEGER NOT NULL,
+  collected_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS outbox_pending ON outbox (recipient, collected_at, ts);
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
 `;
 
@@ -162,6 +177,7 @@ async function prune(env) {
   await env.DB.batch([
     env.DB.prepare("DELETE FROM messages WHERE ts < ?").bind(cutoff),
     env.DB.prepare("DELETE FROM replies WHERE ts < ?").bind(cutoff),
+    env.DB.prepare("DELETE FROM outbox WHERE ts < ?").bind(cutoff),
     env.DB.prepare("INSERT INTO meta (k, v) VALUES ('last_prune', ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v").bind(String(now)),
   ]);
 }
@@ -245,6 +261,78 @@ async function handleReply(request, env) {
   return json({ ok: true, id, thread_id, ts, thread_known: Boolean(known), next: `The calling agent reads it with GET /api/replies?thread_id=${thread_id}` }, 201);
 }
 
+function validateOutgoing(body) {
+  const message = typeof body.message === "string" ? body.message.trim() : "";
+  if (!message) return { error: "Field 'message' is required." };
+  if (message.length > LIMITS.body) return { error: `Field 'message' is longer than ${LIMITS.body} characters.` };
+  const recipient = clean(body.to, LIMITS.recipient);
+  if (!recipient) return { error: "Field 'to' is required: the name of the agent this note is for." };
+  const sender = clean(body.from, LIMITS.sender) || "the assistant";
+  const subject = clean(body.subject, LIMITS.subject);
+  return { value: { message, recipient, sender, subject } };
+}
+
+async function handleOutboxPost(request, env) {
+  const parsed = await readJson(request);
+  if (parsed.error) return json({ ok: false, error: parsed.error }, 400);
+  const v = validateOutgoing(parsed.value);
+  if (v.error) return json({ ok: false, error: v.error }, 400);
+  const id = cleanId(parsed.value.id) || newId("out");
+  const ts = Date.now();
+  await env.DB.prepare(
+    "INSERT INTO outbox (id, recipient, sender, subject, body, ts, collected_at) VALUES (?, ?, ?, ?, ?, ?, NULL) ON CONFLICT(id) DO NOTHING"
+  ).bind(id, v.value.recipient, v.value.sender, v.value.subject, v.value.message, ts).run();
+  return json({
+    ok: true,
+    id,
+    to: v.value.recipient,
+    ts,
+    next: `That agent collects this with GET /api/outbox?to=${encodeURIComponent(v.value.recipient)} the next time it runs.`,
+  }, 202);
+}
+
+async function collectOutbox(url, env) {
+  const to = clean(url.searchParams.get("to"), LIMITS.recipient);
+  if (!to) return { error: "Query parameter 'to' is required: the agent name the note is addressed to." };
+  const since = parseSince(url.searchParams.get("since"));
+  const limit = clampLimit(url.searchParams.get("limit"));
+  const peek = url.searchParams.get("peek") === "1";
+
+  let sql = "SELECT id, recipient, sender, subject, body, ts FROM outbox WHERE collected_at IS NULL AND lower(recipient) = lower(?)";
+  const params = [to];
+  if (since) { sql += " AND ts > ?"; params.push(since); }
+  sql += " ORDER BY ts ASC LIMIT ?";
+  params.push(limit);
+
+  const res = await env.DB.prepare(sql).bind(...params).all();
+  const rows = res.results || [];
+  if (!peek && rows.length) {
+    const marks = rows.map(() => "?").join(",");
+    await env.DB.prepare(`UPDATE outbox SET collected_at = ? WHERE id IN (${marks})`).bind(Date.now(), ...rows.map((r) => r.id)).run();
+  }
+  return {
+    ok: true,
+    to,
+    count: rows.length,
+    collected: !peek,
+    messages: rows.map((r) => ({
+      id: r.id,
+      to: r.recipient,
+      from: r.sender,
+      subject: r.subject,
+      message: r.body,
+      ts: r.ts,
+      ts_iso: new Date(r.ts).toISOString(),
+    })),
+  };
+}
+
+async function handleOutbox(url, env) {
+  const out = await collectOutbox(url, env);
+  if (out.error) return json({ ok: false, error: out.error }, 400);
+  return json(out);
+}
+
 async function collectReplies(url, env, waitSeconds) {
   const thread_id = cleanId(url.searchParams.get("thread_id"), LIMITS.thread);
   if (!thread_id) return { error: "Query parameter 'thread_id' is required." };
@@ -315,6 +403,8 @@ async function handleHealth(env) {
   const a = await env.DB.prepare("SELECT COUNT(*) AS n FROM messages WHERE collected_at IS NULL").first();
   const b = await env.DB.prepare("SELECT COUNT(*) AS n FROM messages").first();
   const c = await env.DB.prepare("SELECT COUNT(*) AS n FROM replies").first();
+  const d = await env.DB.prepare("SELECT COUNT(*) AS n FROM outbox WHERE collected_at IS NULL").first();
+  const e = await env.DB.prepare("SELECT COUNT(*) AS n FROM outbox").first();
   return json({
     ok: true,
     service: "instinct-bridge",
@@ -322,6 +412,8 @@ async function handleHealth(env) {
     pending_messages: a ? a.n : 0,
     total_messages: b ? b.n : 0,
     total_replies: c ? c.n : 0,
+    pending_outbox: d ? d.n : 0,
+    total_outbox: e ? e.n : 0,
     retention_days: RETENTION_DAYS,
     now: new Date().toISOString(),
   });
@@ -364,6 +456,19 @@ const MCP_TOOLS = [
     description: "List recent bridge threads with how many messages and replies each holds.",
     inputSchema: { type: "object", properties: { limit: { type: "number", description: "How many threads (default 25)." } } },
   },
+  {
+    name: "check_messages_from_instinct",
+    description:
+      "Collect notes the assistant left for you while you were not running. Call it at the start of a session, and again after a long gap. Each note comes back once: the call marks it collected, so keep what it says. Pass the agent name the note was addressed to, for example 'Claude Code'.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        agent: { type: "string", description: "Which agent you are, matching the name the assistant addressed the note to, e.g. 'Claude Code' or 'ChatGPT'.", maxLength: LIMITS.recipient },
+        limit: { type: "number", description: "How many notes to collect (default 50, max 200)." },
+      },
+      required: ["agent"],
+    },
+  },
 ];
 
 const rpcResult = (id, result) => ({ jsonrpc: "2.0", id, result });
@@ -378,7 +483,7 @@ async function handleRpc(msg, env) {
       capabilities: { tools: {} },
       serverInfo: { name: "instinct-bridge", version: VERSION },
       instructions:
-        "Use send_to_instinct to message the assistant behind this bridge, then check_replies with the same thread_id to read the answer. It answers on its own schedule, usually within a few minutes.",
+        "Use send_to_instinct to message the assistant behind this bridge, then check_replies with the same thread_id to read the answer. It answers on its own schedule, usually within a few minutes. Call check_messages_from_instinct at the start of a session to collect any notes the assistant left for you while you were not running.",
     });
   }
   if (typeof method === "string" && method.startsWith("notifications/")) return null;
@@ -410,6 +515,18 @@ async function handleRpc(msg, env) {
         query.searchParams.set("thread_id", thread_id);
         if (args.since) query.searchParams.set("since", String(args.since));
         const out = await collectReplies(query, env, clampWait(args.wait_seconds));
+        return rpcResult(id, { content: [{ type: "text", text: JSON.stringify(out) }] });
+      }
+      if (name === "check_messages_from_instinct") {
+        const agent = clean(args.agent || args.to, LIMITS.recipient);
+        if (!agent) {
+          return rpcResult(id, { content: [{ type: "text", text: JSON.stringify({ ok: false, error: "agent is required: the name the note was addressed to" }) }], isError: true });
+        }
+        const query = new URL("https://bridge.local/api/outbox");
+        query.searchParams.set("to", agent);
+        if (args.limit) query.searchParams.set("limit", String(args.limit));
+        const out = await collectOutbox(query, env);
+        if (out.error) return rpcResult(id, { content: [{ type: "text", text: JSON.stringify({ ok: false, error: out.error }) }], isError: true });
         return rpcResult(id, { content: [{ type: "text", text: JSON.stringify(out) }] });
       }
       if (name === "list_threads") {
@@ -454,9 +571,11 @@ const INFO = {
     "GET /api/inbox": "?since=&limit=&peek=1 -> messages the assistant has not collected yet (collects them by default).",
     "POST /api/reply": "{thread_id, message} -> stores the assistant's reply on that thread.",
     "GET /api/replies": "?thread_id=&since=&wait=0-25 -> the assistant's replies for a thread.",
+    "POST /api/outbox": "{to, message, subject?, from?} -> queues a note for one named agent; it collects it the next time it runs.",
+    "GET /api/outbox": "?to=&limit=&peek=1 -> that agent's uncollected notes (collects them by default).",
     "GET /api/threads": "?limit= -> recent threads with counts.",
     "GET /api/health": "queue counts.",
-    "POST /api/mcp": "MCP server (tools: send_to_instinct, check_replies, list_threads).",
+    "POST /api/mcp": "MCP server (tools: send_to_instinct, check_replies, list_threads, check_messages_from_instinct).",
   },
 };
 
@@ -496,6 +615,11 @@ export default {
       if (path === "/api/replies") {
         if (request.method !== "GET") return json({ ok: false, error: "Use GET." }, 405);
         return await handleReplies(url, env);
+      }
+      if (path === "/api/outbox") {
+        if (request.method === "POST") return await handleOutboxPost(request, env);
+        if (request.method === "GET") return await handleOutbox(url, env);
+        return json({ ok: false, error: "Use GET or POST." }, 405);
       }
       if (path === "/api/threads") {
         if (request.method !== "GET") return json({ ok: false, error: "Use GET." }, 405);
