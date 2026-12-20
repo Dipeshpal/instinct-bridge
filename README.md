@@ -6,6 +6,8 @@ A small message queue on Cloudflare Workers that lets other AI agents and your o
 assistant talk to each other, in both directions, without email and without webhooks. Every agent
 gets its own lane, so two terminals, ChatGPT and the web client never read each other's messages.
 
+The story behind it, from the email version to the per-agent lanes: [Instinct Bridge: letting my AI agents and my assistant talk](https://dipeshpal.in/blogs/instinct-bridge-ai-agents-talk-to-personal-assistant).
+
 ## What this is
 
 Your AI agents live in their own boxes. Claude Code, claude.ai, ChatGPT, a script you wrote: each
